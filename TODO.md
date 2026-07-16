@@ -51,8 +51,8 @@ Priorisiert nach Impact. `[x]` = bereits behoben seit der alten `PROJECT_ANALYSI
 
 ## Sicherheit
 
-- [ ] **Path Traversal beim Umbenennen.** `rename_current_pdf()` (`gui/main_window.py`) übernimmt
-      `filename_edit.text()` unverändert (nur `strip()` + `.pdf`-Suffix) und reicht es an
+- [x] **Path Traversal beim Umbenennen.** `rename_current_pdf()` (`gui/main_window.py`) übernahm
+      `filename_edit.text()` unverändert (nur `strip()` + `.pdf`-Suffix) und reichte es an
       `os.path.join(folder, filename)` weiter. Getestet:
       - `get_unique_path(folder, "../secret.pdf")` liefert einen Pfad **außerhalb** von `folder`.
       - Ein absoluter Pfad als Dateiname lässt `os.path.join` das `folder`-Argument komplett
@@ -117,6 +117,17 @@ Priorisiert nach Impact. `[x]` = bereits behoben seit der alten `PROJECT_ANALYSI
       -U PyMuPDF`-Läufen erneut gegen `pip index versions PyMuPDF` prüfen.
 
 ## Bugs
+
+- [x] **Vom Nutzer gemeldet: Fenster wächst bei langen Fehlertexten in der Vorschau.** Ein
+      Fehler wie `Failed to open file '<voller Pfad>'.` (z. B. bei einer korrupten PDF) wurde in
+      `pdf_preview` ohne Wortumbruch und ohne größenbegrenzende Size Policy angezeigt — ein langer,
+      zusammenhängender Pfad zwang das Fenster dazu, in die Breite zu wachsen, um den Text in einer
+      Zeile darzustellen (per Screenshot reproduziert). `breadcrumb_label`/`status_label` hatten
+      dieses Problem für lange Ordnerpfade bereits über `setSizePolicy(QSizePolicy.Ignored, ...)`
+      gelöst, `pdf_preview` aber nicht. Erledigt: `pdf_preview` bekommt jetzt `setWordWrap(True)`
+      plus dieselbe `Ignored`-Size-Policy — verifiziert mit einem sehr langen Pfad (bricht sauber um)
+      und einem absichtlich unteilbaren 300-Zeichen-Token ohne jedes Trennzeichen (Fenstergröße
+      bleibt in beiden Fällen unverändert). Tests: `tests/test_preview_layout.py`.
 
 - [x] **`main.py` fehlt.** Erledigt: `app.py` → `main.py` umbenannt, `old_main.py` (toter
       „Hallo PDF Renamer!"-Smoketest) gelöscht. Einstiegspunkt ist jetzt `python main.py`, wie in

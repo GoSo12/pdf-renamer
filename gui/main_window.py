@@ -220,6 +220,13 @@ class MainWindow(QMainWindow):
         self.pdf_preview = QLabel("Keine PDF ausgewählt")
         self.pdf_preview.setObjectName("previewCard")
         self.pdf_preview.setAlignment(Qt.AlignCenter)
+        self.pdf_preview.setWordWrap(True)
+        # Ignored statt Preferred: lange Fehlertexte (z.B. ein voller Dateipfad
+        # in "Failed to open file '...'") duerfen das Fenster nicht in die
+        # Breite zwingen - das Label darf innerhalb des Layouts frei
+        # schrumpfen/wachsen, ohne dass sein Inhalt die Fenstergroesse
+        # bestimmt (gleiches Muster wie bei breadcrumb_label/status_label).
+        self.pdf_preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.pdf_preview.setMinimumWidth(500)
         self.pdf_preview.setMinimumHeight(650)
 
