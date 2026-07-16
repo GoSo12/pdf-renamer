@@ -651,6 +651,13 @@ class MainWindow(QMainWindow):
     
     def get_unique_path(self, folder, filename):
 
+        # Path-Traversal-Schutz: nur der reine Dateiname wird verwendet.
+        # Pfadanteile im String ("../geheim.pdf", ein absoluter Pfad, o.ae.)
+        # werden verworfen, statt sie an os.path.join() weiterzureichen -
+        # sonst koennte os.rename() ausserhalb von `folder` landen (getestet,
+        # siehe TODO.md).
+        filename = os.path.basename(filename)
+
         base_name, ext = os.path.splitext(filename)
         candidate = os.path.join(folder, filename)
 

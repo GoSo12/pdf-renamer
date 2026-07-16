@@ -53,8 +53,11 @@ GUI-Framework oder laufendes Ollama (siehe `TODO.md`, Abschnitt Tests).
 3. **Pro PDF, im Worker-Thread** (`AIWorker.run`):
    - `PdfReader.extract_text()` liest den reinen Text aller Seiten via PyMuPDF.
    - `AIAnalyzer.analyze()` baut daraus einen deutschen Prompt (Text auf die ersten 6000 Zeichen
-     gekürzt), ruft `ollama.chat(model="qwen3:8b", ...)` auf und verlangt eine Antwort in **exakt**
-     diesem JSON-Format:
+     gekürzt, in `<<<DOKUMENT_START>>>`/`<<<DOKUMENT_ENDE>>>`-Markierungen eingeschlossen mit einer
+     expliziten Anweisung, den Inhalt nur als Rohdaten zu behandeln — Abmilderung gegen Prompt
+     Injection über präparierte PDFs, siehe `TODO.md`), ruft `ollama.Client(timeout=90).chat(
+     model="qwen3:8b", ...)` auf (Timeout, damit ein hängender Ollama-Prozess den Worker nicht für
+     immer blockiert) und verlangt eine Antwort in **exakt** diesem JSON-Format:
      ```json
      {
        "sender": "",
@@ -77,10 +80,13 @@ GUI-Framework oder laufendes Ollama (siehe `TODO.md`, Abschnitt Tests).
    zufällig die aktuell angezeigte ist — sofort in die Eingabefelder übernommen
    (`apply_ai_result()`).
 5. **Linke Seite: Vorschau.** `show_current_pdf()` ruft `PdfReader.render_first_page()` auf, das
-   die erste Seite mit PyMuPDF bei 3-fachem Zoom (`fitz.Matrix(3, 3)`) als PNG rendert; das Bild
-   wird in ein `QPixmap` geladen und skaliert ins Vorschau-Label eingepasst. Läuft synchron im
-   GUI-Thread (kein Worker) — für normal große PDF-Seiten kein spürbares Problem, für Extremfälle
-   siehe `TODO.md`.
+   die erste Seite mit PyMuPDF rendert, standardmäßig bei 3-fachem Zoom — der Zoomfaktor wird aber
+   an `MAX_PREVIEW_DIMENSION = 4000` px (längere Seitenkante) gedeckelt, damit eine PDF mit
+   pathologisch großer Seite (der Standard erlaubt bis zu 14400×14400pt) nicht zu einem
+   mehrere-Gigabyte-großen Rohpuffer im GUI-Thread führt (siehe `TODO.md`). Für alle gängigen
+   Papierformate (Letter, A4, Legal, A3) ändert das nichts am bisherigen 3x-Zoom. Das Ergebnis wird
+   als PNG zurückgegeben, in ein `QPixmap` geladen und skaliert ins Vorschau-Label eingepasst. Läuft
+   synchron im GUI-Thread (kein Worker) — für normal große PDF-Seiten kein spürbares Problem.
 6. **Rechte Seite: Editierbare Felder.** Absender, Dokumenttyp, Datum, Titel sind normale
    `QLineEdit`s, vorbefüllt aus dem KI-Ergebnis, aber frei überschreibbar. Jede Änderung an
    Absender/Datum/Titel löst `update_filename()` aus, das über `build_filename_from_gui()` live

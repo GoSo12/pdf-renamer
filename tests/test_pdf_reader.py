@@ -1,7 +1,9 @@
+import time
+
 import fitz
 import pytest
 
-from core.pdf_reader import PdfReader
+from core.pdf_reader import MAX_PREVIEW_DIMENSION, PdfReader
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
@@ -92,16 +94,43 @@ def test_extract_text_raises_on_password_protected_pdf(tmp_path):
         PdfReader.extract_text(p)
 
 
-@pytest.mark.slow
-def test_render_first_page_on_maximum_size_page_is_very_expensive(tmp_path):
-    """Dokumentiert den DoS-Befund aus TODO.md: render_first_page() rendert immer mit
-    festem 3x-Zoom, unabhaengig von der Seitengroesse. Eine Seite an der vom
-    PDF-Standard erlaubten Obergrenze (14400x14400pt) ergibt einen ~5,3-GB-Rohpuffer
-    und dauert mehrere Sekunden - deshalb als 'slow' markiert und nicht Teil des
-    Standard-Testlaufs (siehe README: `pytest -m "not slow"`)."""
+def test_render_first_page_caps_resolution_for_oversized_pages(tmp_path):
+    """Regressionstest fuer den DoS-Fix aus TODO.md: render_first_page() deckelt den
+    Zoomfaktor jetzt an der Seitengroesse, statt immer mit festem 3x-Zoom zu rendern.
+    Eine Seite an der vom PDF-Standard erlaubten Obergrenze (14400x14400pt) waere bei
+    festem 3x-Zoom ein ~5,3-GB-Rohpuffer und mehrere Sekunden Rechenzeit gewesen -
+    jetzt bleibt die laengere Bildkante unter MAX_PREVIEW_DIMENSION Pixeln und die
+    Berechnung ist schnell."""
     p = tmp_path / "huge.pdf"
     _make_pdf(p, "Huge page", width=14400, height=14400)
 
+    start = time.time()
     img = PdfReader.render_first_page(p)
+    elapsed = time.time() - start
 
     assert img[:8] == PNG_MAGIC
+    assert elapsed < 5, f"Rendering dauerte {elapsed:.1f}s - Deckelung wirkt nicht mehr"
+
+    rendered = fitz.Pixmap(img)
+    assert max(rendered.width, rendered.height) <= MAX_PREVIEW_DIMENSION
+
+
+def test_render_first_page_keeps_3x_zoom_for_normal_sized_pages(tmp_path):
+    """Normale Seitengroessen duerfen durch die Deckelung nicht beeintraechtigt
+    werden - sie liegen weit unter MAX_PREVIEW_DIMENSION und sollen weiterhin beim
+    bisherigen 3x-Zoom bleiben."""
+    p = tmp_path / "normal.pdf"
+
+    doc = fitz.open()
+    page = doc.new_page()  # Standardgroesse von fitz: A4 (595x842pt)
+    page.insert_text((72, 72), "Normal page")
+    expected_width = round(page.rect.width * 3)
+    expected_height = round(page.rect.height * 3)
+    doc.save(p)
+    doc.close()
+
+    img = PdfReader.render_first_page(p)
+    rendered = fitz.Pixmap(img)
+
+    assert rendered.width == expected_width
+    assert rendered.height == expected_height

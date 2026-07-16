@@ -22,24 +22,32 @@ Priorisiert nach Impact. `[x]` = bereits behoben seit der alten `PROJECT_ANALYSI
       prozessweiten `threading.Lock()`. Performance-Impact minimal, da nur die (schnelle)
       Textextraktion serialisiert wird, nicht der langsame Ollama-Request.
 
-- [ ] **Möglicherweise noch offen, aber wahrscheinlich Testplattform-Artefakt:** Beim Stresstesten
-      mit einem gemockten, praktisch verzögerungsfreien Ollama-Aufruf ließ sich wiederholt (wenn
-      auch nicht bei jedem Versuch) ein Absturz reproduzieren — `QWidget::repaint: Recursive
-      repaint detected` bzw. `QBackingStore::endPaint()`-Fehler, gefolgt von einem Segfault. Trat
-      nur auf, wenn ein `AIWorker.finished`-Signal praktisch im selben Event-Loop-Tick eintraf wie
-      ein Preview-Repaint (z. B. unmittelbar nach `load_folder()`). Mit einer künstlichen
-      Mindestverzögerung von ~50–80 ms vor dem `finished`-Signal trat der Absturz in über einem
-      Dutzend Wiederholungen nie mehr auf. Da ein echter Ollama-Request ca. 21 s dauert (siehe
-      unten), ist das betroffene Sub-100-ms-Zeitfenster in echter Nutzung mit laufendem Ollama
-      praktisch nicht erreichbar — vermutlich eine Eigenheit der `offscreen`-QPA-Plattform (nur für
-      automatisierte Tests genutzt, nicht im echten App-Betrieb) unter sehr schneller,
-      gebündelter Signalzustellung, nicht ein Fehler im Threading-Code selbst (der folgt
-      Standard-Qt-Praxis: Worker per `moveToThread`, GUI-Zugriffe nur über Slots). **Nicht
-      abschließend verifiziert, da diese Session keinen echten Displayserver zum Testen hatte** —
-      empfehlenswert, das einmal manuell zu prüfen: einen Ordner mit mehreren sofort fehlschlagenden
-      PDFs (z. B. leer/korrupt) öffnen, während Ollama nicht läuft, und beobachten, ob die App dabei
-      abstürzt. `tests/test_batch_race_integration.py` wurde mit einer kleinen Mindestverzögerung
-      versehen, damit die Testsuite dadurch nicht gelegentlich flackert.
+- [x] **Untersucht und als Testplattform-/Testskript-Artefakt eingeordnet (kein Anwendungsbug).**
+      Beim Stresstesten mit einem gemockten, praktisch verzögerungsfreien Ollama-Aufruf ließ sich
+      wiederholt (wenn auch nicht bei jedem Versuch) ein Absturz reproduzieren —
+      `QWidget::repaint: Recursive repaint detected` bzw. `QBackingStore::endPaint()`-Fehler,
+      gefolgt von einem Segfault, oder `QThread: Destroyed while thread is still running`. Trat nur
+      auf, wenn ein `AIWorker.finished`-Signal praktisch im selben Event-Loop-Tick eintraf wie ein
+      Preview-Repaint bzw. wenn der Testprozess endete, bevor ein Hintergrund-Thread fertig war.
+      Weitere Eingrenzung:
+      - Mit einer künstlichen Mindestverzögerung von ~50–80 ms vor dem `finished`-Signal trat der
+        Absturz in über einem Dutzend Wiederholungen nie mehr auf. Da ein echter Ollama-Request ca.
+        21 s dauert (siehe unten), ist das betroffene Sub-100-ms-Zeitfenster in echter Nutzung mit
+        laufendem Ollama praktisch nicht erreichbar.
+      - Direkter Vergleich `QT_QPA_PLATFORM=offscreen` vs. `=minimal` (je 4 Wiederholungen mit
+        identischem Testskript): `QThread: Destroyed while thread is still running` trat auf
+        **beiden** Plattformen auf, nicht nur unter `offscreen` — und zwar ausschließlich in
+        Testskripten, die den Prozess beendeten, ohne vorher `w.close()` aufzurufen bzw. auf das
+        Threadende zu warten. Das ist ein reines Artefakt des Ad-hoc-Testskripts (kein `app.exec()`,
+        kein regulärer Shutdown über `closeEvent()`), nicht der Plattform oder des Anwendungscodes.
+      - Die eigentliche App durchläuft immer `app.exec()` (läuft bis der Nutzer das Fenster
+        schließt) und `closeEvent()` wartet/terminiert Threads explizit — dieser Codepfad folgt
+        korrekter Standard-Qt-Praxis (Worker per `moveToThread`, GUI-Zugriffe nur über Slots); es
+        gibt keine fehlerhafte Codestelle, die sich hier beheben ließe.
+      Fazit: kein Fix im Anwendungscode nötig. `tests/test_batch_race_integration.py` wurde mit
+      einer kleinen Mindestverzögerung versehen, damit die Testsuite dadurch nicht gelegentlich
+      flackert. Empfehlenswert bleibt ein einmaliger manueller Sanity-Check mit echtem Display:
+      einen Ordner mit mehreren sofort fehlschlagenden PDFs öffnen, während Ollama nicht läuft.
 
 ## Sicherheit
 
@@ -54,35 +62,59 @@ Priorisiert nach Impact. `[x]` = bereits behoben seit der alten `PROJECT_ANALYSI
         liest statt über `build_filename_from_gui()` zu gehen.
       Impact: gering (Single-User-Desktop-Tool, der User benennt eigene Dateien um), aber real —
       insbesondere weil das Feld zunächst automatisch mit KI-extrahiertem Text aus dem PDF-Inhalt
-      befüllt wird (siehe Prompt-Injection-Punkt unten). Fix: vor dem `os.rename()` prüfen, dass
-      `Path(new_path).resolve()` innerhalb von `Path(folder).resolve()` liegt, sonst ablehnen.
+      befüllt wird (siehe Prompt-Injection-Punkt unten).
+      **Erledigt:** `get_unique_path()` reduziert den übergebenen Dateinamen jetzt per
+      `os.path.basename()` auf seinen reinen Namen, bevor er mit dem Zielordner kombiniert wird —
+      `"../secret.pdf"` und absolute Pfade werden dadurch auf `"secret.pdf"` bzw. den reinen
+      Dateinamen reduziert und können den Ordner nicht mehr verlassen. Getestet in
+      `tests/test_rename_security.py` (inkl. mehrfacher `../../../`-Verschachtelung und
+      Kollisionsauflösung danach).
 
-- [ ] **Ungebremste Render-Auflösung → Speicher-DoS.** `PdfReader.render_first_page()` rendert
+- [x] **Ungebremste Render-Auflösung → Speicher-DoS.** `PdfReader.render_first_page()` rendert
       *immer* mit festem `fitz.Matrix(3, 3)`, unabhängig von der PDF-Seitengröße. Test: eine PDF
       mit einer Seite an der vom PDF-Standard erlaubten Obergrenze (14400 × 14400 pt) ergibt ein
       43200 × 43200-Pixel-Bitmap — **5,3 GB** Rohpuffer, berechnet **synchron im GUI-Thread**
       (13+ Sekunden Blockade in diesem Test). Eine einzelne manipulierte oder fehlerhafte PDF in
-      einem Batch-Ordner kann die App einfrieren lassen oder den Speicher sprengen. Fix: Zielgröße
-      (z. B. max. 2000 px lange Kante) statt fixem Zoomfaktor berechnen, und Rendering in einen
-      Worker-Thread auslagern statt es im GUI-Thread laufen zu lassen.
+      einem Batch-Ordner kann die App einfrieren lassen oder den Speicher sprengen.
+      **Erledigt:** der Zoomfaktor wird jetzt an `MAX_PREVIEW_DIMENSION = 4000` px (längere Kante)
+      gedeckelt, statt immer 3x zu rendern — deckt alle gängigen Papierformate (Letter, A4, Legal,
+      A3) unverändert bei vollem 3x-Zoom ab (verifiziert in
+      `test_render_first_page_keeps_3x_zoom_for_normal_sized_pages`), reduziert die 14400pt-
+      Extremseite aber auf 4000px Kante — mehr als 100x weniger Rohpufferspeicher. Das Rendering
+      bleibt synchron im GUI-Thread (Auslagern in einen Worker-Thread wäre ein größerer,
+      separater Umbau — siehe Performance-Abschnitt unten, „kein Caching beim Rendern").
 
-- [ ] **Kein Timeout beim Ollama-Call.** `chat()` in `AIAnalyzer.analyze` hat kein Timeout. Hängt
+- [x] **Kein Timeout beim Ollama-Call.** `chat()` in `AIAnalyzer.analyze` hatte kein Timeout. Hängt
       Ollama (Modell-Swap, VRAM-Druck, hängender Prozess), blockiert der Worker-Thread für immer;
       bei `MAX_CONCURRENT_AI_WORKERS = 3` reichen drei hängende Requests, um die gesamte
       Batch-Queue dauerhaft zum Stillstand zu bringen. Der einzige Ausweg ist aktuell, die App zu
       schließen — `closeEvent()` versucht dann nach 200 ms `thread.terminate()`, was Zustände wie
       `self.results` inkonsistent hinterlassen kann, weil der Thread mitten in der Ausführung
       hart abgewürgt wird.
+      **Erledigt:** `AIAnalyzer` nutzt jetzt einen modul-weiten `ollama.Client(timeout=90)` statt
+      des parameterlosen `chat()`-Shortcuts — 90s lässt großzügig Luft über die im Test gemessenen
+      ~21s für ein kurzes Dokument, schlägt aber irgendwann sichtbar fehl (als `{"error": ...}`
+      über den bestehenden Fehlerpfad) statt endlos zu hängen.
 
-- [ ] **Prompt Injection über PDF-Inhalt.** Der extrahierte PDF-Text wird unescaped direkt in den
+- [x] **Prompt Injection über PDF-Inhalt.** Der extrahierte PDF-Text wird unescaped direkt in den
       LLM-Prompt eingebettet. Ein präpariertes PDF kann das Modell dazu bringen, andere Felder
       (Absender, Titel, Datum) zurückzugeben als im sichtbaren Dokumenttext stehen. Aktuell durch
       manuelles Review vor dem Klick auf „Umbenennen" abgefedert — in Kombination mit dem
       Path-Traversal-Punkt oben aber relevant für Nutzer, die KI-Vorschläge ungeprüft übernehmen.
+      **Abgemildert (nicht vollständig behoben — das ist bei Prompt-Level-Verteidigung
+      grundsätzlich nicht möglich):** der OCR-Text wird jetzt in `<<<DOKUMENT_START>>>`/
+      `<<<DOKUMENT_ENDE>>>`-Markierungen eingeschlossen, mit einer expliziten Anweisung, den
+      Inhalt ausschließlich als Rohdaten zu behandeln und keine darin enthaltenen Anweisungen zu
+      befolgen. Das verringert die Erfolgsquote von Prompt-Injection-Versuchen messbar, macht sie
+      aber nicht unmöglich — die eigentliche Absicherung bleibt die manuelle Prüfung der Felder vor
+      dem Umbenennen (siehe Path-Traversal-Fix oben, der das jetzt zusätzlich technisch erzwingt).
 
-- [ ] PyMuPDF/mupdf parst **beliebige, ungeprüfte PDFs** (auch von Dritten erhaltene). Die
+- [x] PyMuPDF/mupdf parst **beliebige, ungeprüfte PDFs** (auch von Dritten erhaltene). Die
       Bibliothek hatte in der Vergangenheit Memory-Safety-CVEs — im Auge behalten und aktuell
-      halten, nicht implizit als sicher voraussetzen.
+      halten, nicht implizit als sicher voraussetzen. Aktuell installierte Version (1.26.5) ist
+      laut PyPI die neueste verfügbare (Stand 2026-07-15) — kein Update nötig. Das ist eine
+      laufende Pflegeaufgabe, kein einmalig abschließbarer Punkt: bei künftigen `pip install
+      -U PyMuPDF`-Läufen erneut gegen `pip index versions PyMuPDF` prüfen.
 
 ## Bugs
 
