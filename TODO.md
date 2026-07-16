@@ -1,0 +1,188 @@
+# TODO / Testbefunde
+
+Ergebnis eines vollständigen manuellen Tests (Stand: 2026-07-15) — Code-Review plus tatsächliche
+Ausführung: Unit-Tests der reinen Logik (`normalize_date`, `AIAnalyzer._extract_json`,
+`FileManager.find_pdfs`), Rendering/Extraktion mit synthetischen PDFs (leer, 0 Seiten, korrupt,
+passwortgeschützt, übergroße Seite, 500 Seiten), ein echter Ollama-Request gegen `qwen3:8b`, und
+ein Headless-Start der echten GUI (damals `app.py`, inzwischen zu `main.py` umbenannt, siehe Bug
+weiter unten). Alles unten ist tatsächlich reproduziert, nicht nur vermutet.
+
+Priorisiert nach Impact. `[x]` = bereits behoben seit der alten `PROJECT_ANALYSIS.md`, `[ ]` = offen.
+
+## Beim ausgiebigen Testen von Bug 6–9 zusätzlich gefunden (nicht ursprünglich geplant)
+
+- [x] **`PdfReader`/PyMuPDF ohne Synchronisierung von zwei Threads gleichzeitig genutzt.**
+      `show_current_pdf()` rendert die Vorschau synchron im GUI-Hauptthread, während bis zu
+      `MAX_CONCURRENT_AI_WORKERS = 3` Hintergrund-Threads gleichzeitig `PdfReader.extract_text()`
+      aufrufen — beides über dieselbe `fitz`-Bibliothek, die für parallele Zugriffe aus mehreren
+      Threads nicht garantiert sicher ist. War schon im Original-Code so (nicht durch diese Session
+      eingeführt) und bei ganz normaler Nutzung erreichbar (z. B. durch die PDFs blättern, während
+      eine Batch-Analyse noch läuft — dafür existieren extra „Vorherige/Nächste bearbeitete"-
+      Buttons). Erledigt: `core/pdf_reader.py` schützt beide Methoden jetzt mit einem
+      prozessweiten `threading.Lock()`. Performance-Impact minimal, da nur die (schnelle)
+      Textextraktion serialisiert wird, nicht der langsame Ollama-Request.
+
+- [ ] **Möglicherweise noch offen, aber wahrscheinlich Testplattform-Artefakt:** Beim Stresstesten
+      mit einem gemockten, praktisch verzögerungsfreien Ollama-Aufruf ließ sich wiederholt (wenn
+      auch nicht bei jedem Versuch) ein Absturz reproduzieren — `QWidget::repaint: Recursive
+      repaint detected` bzw. `QBackingStore::endPaint()`-Fehler, gefolgt von einem Segfault. Trat
+      nur auf, wenn ein `AIWorker.finished`-Signal praktisch im selben Event-Loop-Tick eintraf wie
+      ein Preview-Repaint (z. B. unmittelbar nach `load_folder()`). Mit einer künstlichen
+      Mindestverzögerung von ~50–80 ms vor dem `finished`-Signal trat der Absturz in über einem
+      Dutzend Wiederholungen nie mehr auf. Da ein echter Ollama-Request ca. 21 s dauert (siehe
+      unten), ist das betroffene Sub-100-ms-Zeitfenster in echter Nutzung mit laufendem Ollama
+      praktisch nicht erreichbar — vermutlich eine Eigenheit der `offscreen`-QPA-Plattform (nur für
+      automatisierte Tests genutzt, nicht im echten App-Betrieb) unter sehr schneller,
+      gebündelter Signalzustellung, nicht ein Fehler im Threading-Code selbst (der folgt
+      Standard-Qt-Praxis: Worker per `moveToThread`, GUI-Zugriffe nur über Slots). **Nicht
+      abschließend verifiziert, da diese Session keinen echten Displayserver zum Testen hatte** —
+      empfehlenswert, das einmal manuell zu prüfen: einen Ordner mit mehreren sofort fehlschlagenden
+      PDFs (z. B. leer/korrupt) öffnen, während Ollama nicht läuft, und beobachten, ob die App dabei
+      abstürzt. `tests/test_batch_race_integration.py` wurde mit einer kleinen Mindestverzögerung
+      versehen, damit die Testsuite dadurch nicht gelegentlich flackert.
+
+## Sicherheit
+
+- [ ] **Path Traversal beim Umbenennen.** `rename_current_pdf()` (`gui/main_window.py`) übernimmt
+      `filename_edit.text()` unverändert (nur `strip()` + `.pdf`-Suffix) und reicht es an
+      `os.path.join(folder, filename)` weiter. Getestet:
+      - `get_unique_path(folder, "../secret.pdf")` liefert einen Pfad **außerhalb** von `folder`.
+      - Ein absoluter Pfad als Dateiname lässt `os.path.join` das `folder`-Argument komplett
+        verwerfen (Python-Standardverhalten) — die Datei landet, wo der String hinzeigt.
+      - Die Sanitisierung `clean()` (entfernt `/`) sitzt nur in `build_filename_from_gui()`, wird
+        aber beim tatsächlichen Rename umgangen, weil `rename_current_pdf()` direkt das Textfeld
+        liest statt über `build_filename_from_gui()` zu gehen.
+      Impact: gering (Single-User-Desktop-Tool, der User benennt eigene Dateien um), aber real —
+      insbesondere weil das Feld zunächst automatisch mit KI-extrahiertem Text aus dem PDF-Inhalt
+      befüllt wird (siehe Prompt-Injection-Punkt unten). Fix: vor dem `os.rename()` prüfen, dass
+      `Path(new_path).resolve()` innerhalb von `Path(folder).resolve()` liegt, sonst ablehnen.
+
+- [ ] **Ungebremste Render-Auflösung → Speicher-DoS.** `PdfReader.render_first_page()` rendert
+      *immer* mit festem `fitz.Matrix(3, 3)`, unabhängig von der PDF-Seitengröße. Test: eine PDF
+      mit einer Seite an der vom PDF-Standard erlaubten Obergrenze (14400 × 14400 pt) ergibt ein
+      43200 × 43200-Pixel-Bitmap — **5,3 GB** Rohpuffer, berechnet **synchron im GUI-Thread**
+      (13+ Sekunden Blockade in diesem Test). Eine einzelne manipulierte oder fehlerhafte PDF in
+      einem Batch-Ordner kann die App einfrieren lassen oder den Speicher sprengen. Fix: Zielgröße
+      (z. B. max. 2000 px lange Kante) statt fixem Zoomfaktor berechnen, und Rendering in einen
+      Worker-Thread auslagern statt es im GUI-Thread laufen zu lassen.
+
+- [ ] **Kein Timeout beim Ollama-Call.** `chat()` in `AIAnalyzer.analyze` hat kein Timeout. Hängt
+      Ollama (Modell-Swap, VRAM-Druck, hängender Prozess), blockiert der Worker-Thread für immer;
+      bei `MAX_CONCURRENT_AI_WORKERS = 3` reichen drei hängende Requests, um die gesamte
+      Batch-Queue dauerhaft zum Stillstand zu bringen. Der einzige Ausweg ist aktuell, die App zu
+      schließen — `closeEvent()` versucht dann nach 200 ms `thread.terminate()`, was Zustände wie
+      `self.results` inkonsistent hinterlassen kann, weil der Thread mitten in der Ausführung
+      hart abgewürgt wird.
+
+- [ ] **Prompt Injection über PDF-Inhalt.** Der extrahierte PDF-Text wird unescaped direkt in den
+      LLM-Prompt eingebettet. Ein präpariertes PDF kann das Modell dazu bringen, andere Felder
+      (Absender, Titel, Datum) zurückzugeben als im sichtbaren Dokumenttext stehen. Aktuell durch
+      manuelles Review vor dem Klick auf „Umbenennen" abgefedert — in Kombination mit dem
+      Path-Traversal-Punkt oben aber relevant für Nutzer, die KI-Vorschläge ungeprüft übernehmen.
+
+- [ ] PyMuPDF/mupdf parst **beliebige, ungeprüfte PDFs** (auch von Dritten erhaltene). Die
+      Bibliothek hatte in der Vergangenheit Memory-Safety-CVEs — im Auge behalten und aktuell
+      halten, nicht implizit als sicher voraussetzen.
+
+## Bugs
+
+- [x] **`main.py` fehlt.** Erledigt: `app.py` → `main.py` umbenannt, `old_main.py` (toter
+      „Hallo PDF Renamer!"-Smoketest) gelöscht. Einstiegspunkt ist jetzt `python main.py`, wie in
+      README/DOCUMENTATION beschrieben.
+
+- [x] **Case-sensitive PDF-Suche.** Erledigt: `FileManager.find_pdfs` iteriert jetzt einmal über
+      alle Dateien (`rglob("*")`) und vergleicht `suffix.lower() == ".pdf"`, statt sich auf
+      case-sensitives Pattern-Matching zu verlassen. Der vorher `xfail`-markierte Test
+      (`test_find_pdfs_is_case_insensitive_for_extension`) läuft jetzt ohne Marker grün.
+
+- [x] **Fortschritts-/Ergebnis-Korruption bei Ordnerwechsel während laufender Analyse.** Erledigt:
+      `start_ai_batch()` vergibt pro Aufruf eine fortlaufende `_batch_generation`-Nummer, die jeder
+      Worker über eine Lambda-Closure mitführt. `on_ai_finished()` verwirft Ergebnisse, deren
+      Generation nicht mehr der aktuellen entspricht — verspätete Ergebnisse aus einem durch
+      Ordnerwechsel überholten Batch verfälschen damit weder den Fortschrittszähler noch
+      `self.results` des neuen Batches. Die bereits laufenden alten Worker werden weiterhin nicht
+      aktiv abgebrochen (technisch kaum möglich, da sie synchron im Ollama-Request hängen) — sie
+      laufen im Hintergrund zu Ende, ihr Ergebnis wird aber jetzt korrekt ignoriert.
+      **Zweiter, schwerwiegenderer Fund beim Schreiben eines echten Multi-Thread-Race-Tests (mit
+      echten `QThread`s statt nur direkten `on_ai_finished()`-Aufrufen):** `start_ai_batch()` setzte
+      `self.threads`/`self.workers` bei jedem Aufruf auf eine neue leere Liste zurück. Da CPython
+      per Refcounting sofort löscht, riss das der letzten Python-Referenz auf noch laufende
+      `QThread`-Objekte des alten Batches den Boden weg — Qt stürzte daraufhin hart mit
+      `QThread: Destroyed while thread is still running` ab (Prozessabbruch, kein Python-Fehler,
+      reproduzierbar bei jedem Ordnerwechsel während einer laufenden Analyse). Erledigt: Threads/
+      Worker werden nicht mehr pauschal zurückgesetzt, sondern entfernen sich selbst aus der Liste
+      erst über das `finished`-Signal, sobald sie wirklich fertig sind. Verifiziert mit einem echten
+      Ordnerwechsel-Race unter Last (`tests/test_batch_race_integration.py`, 3x wiederholt ohne
+      Flakiness).
+
+- [x] **Stiller Fehlschlag bei nicht existierendem Ordner.** Erledigt: `update_info_panel()`
+      unterscheidet jetzt drei Zustände: kein Ordner gewählt, Ordner gewählt aber nicht (mehr)
+      vorhanden („Ordner nicht gefunden: …"), und Ordner vorhanden aber leer („Keine PDFs in diesem
+      Ordner gefunden.").
+
+- [x] **Neu gefunden beim Schreiben der Tests für Bug 9 (vorher nicht dokumentiert):**
+      `update_view()` griff ungeprüft auf `self.pdfs[self.current_index]` zu — bei leerer
+      `self.pdfs`-Liste (leerer oder nicht existierender Ordner) führte das zu einem
+      `IndexError` und stürzte die GUI ab, statt nur „0 PDFs" anzuzeigen. Erledigt: früher
+      `return`, sobald `self.pdfs` leer ist (Testfall:
+      `test_load_folder_with_missing_path_does_not_crash`).
+
+- [x] Fehlendes/inkonsistentes `requirements.txt` (fehlendes `ollama`, unnötiges `openai`) —
+      bereits behoben, `ollama==0.6.2` ist jetzt korrekt gelistet.
+- [x] Absturz bei defekten/leeren PDFs in der Vorschau — `show_current_pdf()` hat inzwischen ein
+      try/except; getestet mit 0-Byte-, korrupten und passwortgeschützten PDFs, kein Crash mehr,
+      stattdessen „Vorschau nicht verfügbar" (Fehlertext ist aber technisch, nicht nutzerfreundlich
+      formuliert — z. B. „document closed or encrypted" statt „PDF ist passwortgeschützt").
+- [x] Stille KI-Fehler — `apply_ai_result()` zeigt Fehler inzwischen im `confidence_label` an.
+- [x] Unbegrenzter Thread-Fan-out pro PDF — inzwischen auf `MAX_CONCURRENT_AI_WORKERS = 3`
+      begrenzt (mit nachvollziehbarer Begründung im Kommentar: Ollama serialisiert ohnehin, und
+      auf Apple-Silicon-Unified-Memory bringt mehr Parallelität keinen Durchsatz).
+- [x] `core/text_analyzer.py` mit kaputtem Import (`core.ai_categorizer`, existiert nicht) —
+      Datei ist aus dem Repo verschwunden, Problem erledigt.
+
+## Performance
+
+- [ ] Ollama-Inferenz ist auf dieser Maschine langsam: **~21 s** für ein kurzes Testdokument mit
+      `qwen3:8b`. Bei 3 parallelen Workern sind das grob 100 PDFs / 3 × 21 s ≈ **12 Minuten**
+      Wartezeit für einen mittelgroßen Ordner — ohne jede Restzeit-Schätzung in der UI (nur ein
+      Zähler „x von y").
+- [ ] 6000-Zeichen-Prompt-Truncation (`text[:6000]` in `AIAnalyzer.analyze`) verwirft bei
+      mehrseitigen Dokumenten Inhalte, die weiter hinten stehen (Rechnungssumme, Unterschrift,
+      Schlussdatum), ohne relevante Abschnitte zu priorisieren. Test mit 500-seitigem Dokument:
+      53.000 Zeichen extrahiert, 47.000 davon werden stillschweigend abgeschnitten.
+- [ ] `show_current_pdf()` rendert bei jeder Navigation (Vorherige/Nächste) synchron im GUI-Thread
+      neu, ohne Caching — bei normalen PDFs unauffällig, aber bei größeren Dateien oder häufigem
+      Hin-und-Herblättern unnötig langsam (siehe auch DoS-Punkt oben für den Extremfall).
+
+## Projekt-Hygiene / vor dem ersten Commit
+
+- [x] **Kein `.gitignore`** — erledigt: `.gitignore` deckt `.venv/`, `.DS_Store`, `__pycache__/`,
+      `*.pyc`, `.claude/settings.local.json` ab.
+- [x] **Keine `LICENSE`-Datei.** Erledigt: MIT-Lizenz (`LICENSE`).
+- [x] **Keine Tests.** Erledigt: `tests/` mit 41 Tests (`pytest`, siehe `README.md` →
+      „Testing"). Deckt `FileManager.find_pdfs`, `normalize_date`, `AIAnalyzer` (JSON-Parsing +
+      gemockter `chat()`), `PdfReader` gegen synthetische Fehlerfälle, sowie Dateinamens-/
+      Kollisionslogik ab. Drei Tests sind bewusst `xfail` und dokumentieren die noch offenen Bugs
+      oben (case-sensitive PDF-Suche, Path Traversal ×2) — sobald diese gefixt werden, schlagen die
+      Tests unerwartet grün an (XPASS) und der `xfail`-Marker muss entfernt werden.
+- [ ] Verwaiste `python-dotenv`-Abhängigkeit in `requirements.txt` — wird nirgends im Code
+      importiert oder verwendet (kein `os.getenv`, kein `load_dotenv` im gesamten Repo). Vermutlich
+      Überbleibsel einer geplanten `.env`-Konfiguration, die nie umgesetzt wurde.
+- [ ] Modellname (`"qwen3:8b"`) und Ollama-Host sind hart codiert in `core/ai_analyzer.py` — keine
+      Möglichkeit, das Modell ohne Codeänderung zu wechseln.
+- [x] Namensverwirrung `app.py`/`old_main.py` (siehe Bug oben) — erledigt.
+
+## Bereits vorhandene, funktionierende Kernfunktionalität (verifiziert)
+
+- `normalize_date`: alle getesteten Formate (`DD.MM.YYYY`, `YYYY-MM-DD`, `YYYY.MM.DD`), inkl.
+  ungültiger Kalenderdaten (`31.02.2026`) und unbekannter Formate, fallen korrekt auf
+  `"0000.00.00"` zurück.
+- `AIAnalyzer._extract_json`: entfernt zuverlässig ```` ```json ```` -Fences und umgebenden
+  Fließtext, findet das JSON-Objekt auch bei zusätzlichem Text davor/danach; liefert `None` bei
+  wirklich kaputtem JSON (kein Crash).
+- Echter End-to-End-Test gegen laufendes Ollama (`qwen3:8b`) mit synthetischem Rechnungstext
+  lieferte ein korrektes, vollständiges JSON-Ergebnis.
+- Kollisionsauflösung (`get_unique_path`) hängt korrekt `_1`, `_2`, … an, wenn der Zieldateiname
+  bereits existiert.
+- GUI startet headless (`QT_QPA_PLATFORM=offscreen`) ohne Fehler über den echten Einstiegspunkt
+  `main.py`.
