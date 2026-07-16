@@ -21,12 +21,14 @@ Ausführen auf dem eigenen Rechner.
 
 ## Features
 
-- Ordner rekursiv nach PDFs durchsuchen oder einzelne Dateien auswählen.
+- Ordner rekursiv nach PDFs durchsuchen (case-insensitiv, findet auch `.PDF`) oder einzelne
+  Dateien auswählen.
 - Automatische Batch-Analyse im Hintergrund (bis zu 3 PDFs parallel, ohne die UI zu blockieren),
-  mit Fortschrittsanzeige.
-- Für jedes Dokument extrahiert ein lokales LLM (`qwen3:8b` über Ollama) strukturiert: Absender,
-  Dokumenttyp, Datum, Titel, Confidence-Score.
-- Live-Vorschau der ersten Seite jeder PDF.
+  mit Fortschrittsanzeige und laufender Restzeit-Schätzung.
+- Für jedes Dokument extrahiert ein lokales LLM (Standard: `qwen3:8b`, konfigurierbar über `.env`)
+  strukturiert: Absender, Dokumenttyp, Datum, Titel, Confidence-Score.
+- Live-Vorschau der ersten Seite jeder PDF, gecacht — erneutes Anzeigen derselben Datei beim
+  Blättern rendert nicht jedes Mal neu.
 - Editierbare Felder — der Dateinamensvorschlag wird live aktualisiert, während man Absender,
   Datum oder Titel anpasst.
 - Ein Klick (oder Enter) benennt die aktuelle Datei um; Namenskollisionen werden automatisch durch
@@ -51,6 +53,23 @@ python3 -m venv .venv
 source .venv/bin/activate    # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
+
+### Konfiguration (optional)
+
+Standardmäßig wird `qwen3:8b` auf dem lokalen Ollama (`http://localhost:11434`) verwendet. Um ein
+anderes Modell oder einen entfernten Ollama-Server zu nutzen, `.env.example` nach `.env` kopieren
+und anpassen:
+
+```shell
+cp .env.example .env
+```
+
+```
+OLLAMA_MODEL=qwen3:8b
+# OLLAMA_HOST=http://localhost:11434
+```
+
+`.env` ist in `.gitignore` und wird nicht committet.
 
 ## Starten
 
@@ -85,13 +104,13 @@ pytest
 ```
 
 Deckt die reine Logik ohne laufendes Ollama ab: `FileManager.find_pdfs` (inkl. case-insensitiver
-Endungssuche), `normalize_date`, `AIAnalyzer`s JSON-Parsing (inkl. gemocktem `chat()`), `PdfReader`
-gegen synthetische PDFs (leer, korrupt, passwortgeschützt, übergroße Seite), Dateinamens-/
-Kollisionslogik, Ordner-Statusmeldungen (fehlend/leer/gefüllt) sowie den Batch-Generation-Schutz
-gegen Ordnerwechsel-Races — inklusive eines Integrationstests mit echten `QThread`s
-(`tests/test_batch_race_integration.py`). Zwei Tests sind bewusst als `xfail` markiert — sie
-beschreiben das gewünschte, noch nicht implementierte sichere Verhalten für den bekannten offenen
-Path-Traversal-Bug aus `TODO.md`.
+Endungssuche), `normalize_date`, `AIAnalyzer`s JSON-Parsing/Prompt-Kürzung/Modell-Konfiguration
+(inkl. gemocktem `chat()`), `PdfReader` gegen synthetische PDFs (leer, korrupt, passwortgeschützt,
+übergroße Seite), Dateinamens-/Kollisionslogik, Ordner-Statusmeldungen (fehlend/leer/gefüllt), das
+Vorschau-Caching, die Restzeit-Schätzung sowie den Batch-Generation-Schutz gegen
+Ordnerwechsel-Races — inklusive eines Integrationstests mit echten `QThread`s
+(`tests/test_batch_race_integration.py`). Keine `xfail`-Tests mehr — alle zuvor dokumentierten
+Sicherheitsbefunde aus `TODO.md` sind behoben und durch reguläre, grüne Tests abgesichert.
 
 ## Projektstruktur
 
@@ -110,8 +129,9 @@ Details zu Datenfluss und Architektur-Entscheidungen: siehe [`DOCUMENTATION.md`]
 - Nur Deutsch (UI-Text und LLM-Prompt).
 - Kein Undo für Umbenennungen — falsch benannte Dateien müssen manuell zurückbenannt werden.
 - Kein Cache über Sitzungen hinweg: derselbe Ordner erneut geöffnet bedeutet erneute Analyse aller
-  Dateien.
-- Modellname und Ollama-Host sind aktuell in `core/ai_analyzer.py` hart codiert.
+  Dateien (die Vorschau-Bilder werden aber innerhalb einer Sitzung gecacht, siehe oben).
+- Lokale Ollama-Inferenz ist langsam (~20 s pro Dokument, modell-/hardwareabhängig) — für große
+  Ordner entsprechend Geduld einplanen; die UI zeigt eine laufende Restzeit-Schätzung an.
 
 Vollständige, priorisierte Liste offener Punkte inklusive Sicherheits- und
 Performance-Befunden: [`TODO.md`](TODO.md).

@@ -14,12 +14,14 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QPixmap
 from PySide6.QtCore import Qt, QObject, Signal, Slot, QThread, QSize
 from pathlib import Path
+from collections import OrderedDict
 from core.file_manager import FileManager
 from core.pdf_reader import PdfReader
 from core.ai_analyzer import AIAnalyzer
 from datetime import datetime
 
 import os
+import time
 
 # "Aktenschrank" - ruhige, macOS-nahe Optik: viel Weißraum, Haarlinien statt
 # Kästen um jedes Feld, eine einzige Akzentfarbe für Fortschritt/Primäraktion.
@@ -139,6 +141,19 @@ def format_breadcrumb(folder) -> str:
 
     return prefix + " ▸ ".join(tail)
 
+
+def format_duration(seconds: float) -> str:
+    seconds = max(0, round(seconds))
+    minutes, secs = divmod(seconds, 60)
+
+    if minutes == 0:
+        return f"{secs}s"
+
+    if secs == 0:
+        return f"{minutes} Min"
+
+    return f"{minutes} Min {secs}s"
+
 class AIWorker(QObject):
     finished = Signal(object, dict)
     progress = Signal(str)
@@ -185,6 +200,10 @@ class MainWindow(QMainWindow):
     # Unified-Memory keinen Durchsatzgewinn, da die Bandbreite der Flaschenhals ist.
     MAX_CONCURRENT_AI_WORKERS = 3
 
+    # Deckelt den Vorschau-Cache (siehe _get_cached_pixmap), damit sehr grosse
+    # Ordner nicht unbegrenzt Speicher fuer gerenderte Vorschaubilder binden.
+    PREVIEW_CACHE_MAX_ENTRIES = 30
+
     def __init__(self):
         super().__init__()
 
@@ -211,6 +230,8 @@ class MainWindow(QMainWindow):
         self._ai_batch_total = 0
         self._ai_batch_done = 0
         self._batch_generation = 0
+        self._batch_start_time = None
+        self._preview_cache = OrderedDict()
 
         # -------------------------
         # Linke Seite: Vorschau-Karte
@@ -278,6 +299,12 @@ class MainWindow(QMainWindow):
         self.ai_progress_bar.setFixedHeight(3)
         self.ai_progress_bar.setVisible(False)
         right_layout.addWidget(self.ai_progress_bar)
+
+        self.ai_eta_label = QLabel("")
+        self.ai_eta_label.setObjectName("aiStatus")
+        self.ai_eta_label.setWordWrap(True)
+        self.ai_eta_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        right_layout.addWidget(self.ai_eta_label)
 
         right_layout.addWidget(self._hairline())
 
@@ -529,6 +556,30 @@ class MainWindow(QMainWindow):
 
         self.update_filename()
         
+    def _get_cached_pixmap(self, pdf_path):
+        # Gecacht nach (Pfad, mtime): eine geaenderte Datei (andere mtime)
+        # erzeugt automatisch einen neuen Cache-Eintrag statt eines veralteten
+        # Treffers. Cache haelt QPixmaps (nicht die rohen PNG-Bytes), damit
+        # wiederholtes Rendering derselben PDF beim Hin-und-Herblaettern
+        # entfaellt (siehe TODO.md) - das teure fitz-Rendering laeuft nur
+        # einmal pro Datei/Version.
+        cache_key = (pdf_path, pdf_path.stat().st_mtime)
+
+        cached = self._preview_cache.get(cache_key)
+        if cached is not None:
+            self._preview_cache.move_to_end(cache_key)
+            return cached
+
+        img_data = PdfReader.render_first_page(pdf_path)
+        pixmap = QPixmap()
+        pixmap.loadFromData(img_data)
+
+        self._preview_cache[cache_key] = pixmap
+        if len(self._preview_cache) > self.PREVIEW_CACHE_MAX_ENTRIES:
+            self._preview_cache.popitem(last=False)
+
+        return pixmap
+
     def show_current_pdf(self):
 
         if not self.pdfs:
@@ -539,14 +590,11 @@ class MainWindow(QMainWindow):
         pdf_path = self.pdfs[self.current_index]
 
         try:
-            img_data = PdfReader.render_first_page(pdf_path)
+            pixmap = self._get_cached_pixmap(pdf_path)
         except Exception as e:
             self.pdf_preview.setPixmap(QPixmap())
             self.pdf_preview.setText(f"Vorschau nicht verfügbar:\n{pdf_path.name}\n\n{e}")
             return
-
-        pixmap = QPixmap()
-        pixmap.loadFromData(img_data)
 
         # Innenabstand von der Kartenkante, damit das Bild nicht bis in die
         # abgerundeten Ecken der Vorschau-Karte reicht (QSS-border-radius
@@ -697,8 +745,10 @@ class MainWindow(QMainWindow):
 
         self._ai_batch_total = len(self.pdfs)
         self._ai_batch_done = 0
+        self._batch_start_time = time.monotonic()
 
         self.ai_status_label.setText("")
+        self.ai_eta_label.setText("")
         self.ai_progress_bar.setValue(0)
         self.ai_progress_bar.setRange(0, max(self._ai_batch_total, 1))
         self.ai_progress_bar.setVisible(self._ai_batch_total > 0)
@@ -762,9 +812,23 @@ class MainWindow(QMainWindow):
         self._ai_batch_done += 1
         self.ai_progress_bar.setValue(self._ai_batch_done)
 
-        if self._ai_batch_done >= self._ai_batch_total:
+        remaining = self._ai_batch_total - self._ai_batch_done
+
+        if remaining <= 0:
             self.ai_progress_bar.setVisible(False)
             self.ai_status_label.setText("Analyse abgeschlossen")
+            self.ai_eta_label.setText("")
+        elif self._batch_start_time is not None:
+            # Durchschnittliche Wanduhrzeit pro fertiger Datei ueber den
+            # gesamten bisherigen Batch - beruecksichtigt implizit die
+            # Parallelitaet der MAX_CONCURRENT_AI_WORKERS Worker, ohne sie
+            # separat herausrechnen zu muessen.
+            elapsed = time.monotonic() - self._batch_start_time
+            avg_per_doc = elapsed / self._ai_batch_done
+            eta = format_duration(avg_per_doc * remaining)
+            self.ai_eta_label.setText(
+                f"{self._ai_batch_done} von {self._ai_batch_total} fertig · ~{eta} verbleibend"
+            )
 
         if self.pdfs and pdf_path == self.pdfs[self.current_index]:
             self.apply_ai_result(info)

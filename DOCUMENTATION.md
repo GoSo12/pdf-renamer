@@ -6,8 +6,8 @@ PDF Renamer ist ein lokales Desktop-Tool (PySide6/Qt) zum Umbenennen gescannter 
 heruntergeladener PDFs — Rechnungen, Verträge, Steuerunterlagen, Kontoauszüge,
 Dividendengutschriften usw. — anhand ihres Inhalts. Statt Dateien manuell zu öffnen, den relevanten
 Absender/das Datum abzulesen und von Hand umzubenennen, liest das Tool den Text jeder PDF aus,
-schickt ihn an ein **lokal laufendes LLM** (Ollama, Modell `qwen3:8b`) und schlägt einen
-strukturierten Dateinamen der Form
+schickt ihn an ein **lokal laufendes LLM** (Ollama, standardmäßig `qwen3:8b`, per `.env`
+konfigurierbar — siehe `.env.example`) und schlägt einen strukturierten Dateinamen der Form
 
 ```
 YYYY.MM.DD_Absender_Titel.pdf
@@ -52,12 +52,19 @@ GUI-Framework oder laufendes Ollama (siehe `TODO.md`, Abschnitt Tests).
      als Flaschenhals).
 3. **Pro PDF, im Worker-Thread** (`AIWorker.run`):
    - `PdfReader.extract_text()` liest den reinen Text aller Seiten via PyMuPDF.
-   - `AIAnalyzer.analyze()` baut daraus einen deutschen Prompt (Text auf die ersten 6000 Zeichen
-     gekürzt, in `<<<DOKUMENT_START>>>`/`<<<DOKUMENT_ENDE>>>`-Markierungen eingeschlossen mit einer
+   - `AIAnalyzer.analyze()` baut daraus einen deutschen Prompt. Der OCR-Text wird auf
+     `MAX_PROMPT_CHARS = 6000` Zeichen gekürzt — aber nicht mehr nur der Anfang: bei zu langem Text
+     nimmt `_truncate_for_prompt()` die ersten `PROMPT_HEAD_CHARS = 4500` Zeichen UND die letzten
+     1500 Zeichen (mit einer `[... N Zeichen gekürzt ...]`-Markierung dazwischen), damit Inhalte auf
+     der letzten Seite (Rechnungssumme, Unterschrift, Schlussdatum) nicht verloren gehen. Der ganze
+     OCR-Text steckt in `<<<DOKUMENT_START>>>`/`<<<DOKUMENT_ENDE>>>`-Markierungen mit einer
      expliziten Anweisung, den Inhalt nur als Rohdaten zu behandeln — Abmilderung gegen Prompt
-     Injection über präparierte PDFs, siehe `TODO.md`), ruft `ollama.Client(timeout=90).chat(
-     model="qwen3:8b", ...)` auf (Timeout, damit ein hängender Ollama-Prozess den Worker nicht für
-     immer blockiert) und verlangt eine Antwort in **exakt** diesem JSON-Format:
+     Injection über präparierte PDFs, siehe `TODO.md`. Aufgerufen wird
+     `ollama.Client(timeout=90).chat(model=_resolve_model(), ...)` — Timeout, damit ein hängender
+     Ollama-Prozess den Worker nicht für immer blockiert; `_resolve_model()`/`_resolve_host()` lesen
+     `OLLAMA_MODEL`/`OLLAMA_HOST` aus der Umgebung (per `python-dotenv` aus einer optionalen `.env`
+     geladen, siehe `.env.example`), mit `qwen3:8b`/lokalem Ollama als Default. Die Antwort muss
+     **exakt** diesem JSON-Format entsprechen:
      ```json
      {
        "sender": "",
@@ -78,15 +85,26 @@ GUI-Framework oder laufendes Ollama (siehe `TODO.md`, Abschnitt Tests).
    `on_ai_finished`). Dort werden sie in `self.results` (ein Dict, Schlüssel = `Path`-Objekt der
    PDF) abgelegt, der Fortschrittsbalken aktualisiert, und — falls die gerade fertig gewordene PDF
    zufällig die aktuell angezeigte ist — sofort in die Eingabefelder übernommen
-   (`apply_ai_result()`).
-5. **Linke Seite: Vorschau.** `show_current_pdf()` ruft `PdfReader.render_first_page()` auf, das
-   die erste Seite mit PyMuPDF rendert, standardmäßig bei 3-fachem Zoom — der Zoomfaktor wird aber
-   an `MAX_PREVIEW_DIMENSION = 4000` px (längere Seitenkante) gedeckelt, damit eine PDF mit
+   (`apply_ai_result()`). Gleichzeitig aktualisiert `on_ai_finished()` eine Restzeit-Schätzung
+   (`ai_eta_label`): aus der bisher verstrichenen Wanduhrzeit seit `start_ai_batch()`
+   (`_batch_start_time`) geteilt durch die Anzahl fertiger Dateien ergibt sich ein
+   Durchschnittswert pro Datei, hochgerechnet auf die verbleibenden Dateien
+   (`format_duration()` fürs Anzeigeformat). Da diese Rate die tatsächliche Wanduhrzeit misst,
+   berücksichtigt sie implizit die Parallelität der `MAX_CONCURRENT_AI_WORKERS` Worker, ohne sie
+   separat herausrechnen zu müssen.
+5. **Linke Seite: Vorschau.** `show_current_pdf()` fragt zunächst `_get_cached_pixmap()` ab: ein
+   pfad- und mtime-gekeytes `OrderedDict` (`self._preview_cache`, gedeckelt auf
+   `PREVIEW_CACHE_MAX_ENTRIES = 30` Einträge, LRU-Verdrängung) mit bereits gerenderten `QPixmap`s.
+   Nur bei einem Cache-Miss ruft es `PdfReader.render_first_page()` auf, das die erste Seite mit
+   PyMuPDF rendert, standardmäßig bei 3-fachem Zoom — der Zoomfaktor wird aber an
+   `MAX_PREVIEW_DIMENSION = 4000` px (längere Seitenkante) gedeckelt, damit eine PDF mit
    pathologisch großer Seite (der Standard erlaubt bis zu 14400×14400pt) nicht zu einem
    mehrere-Gigabyte-großen Rohpuffer im GUI-Thread führt (siehe `TODO.md`). Für alle gängigen
    Papierformate (Letter, A4, Legal, A3) ändert das nichts am bisherigen 3x-Zoom. Das Ergebnis wird
-   als PNG zurückgegeben, in ein `QPixmap` geladen und skaliert ins Vorschau-Label eingepasst. Läuft
-   synchron im GUI-Thread (kein Worker) — für normal große PDF-Seiten kein spürbares Problem.
+   als PNG zurückgegeben, in ein `QPixmap` geladen, gecacht und skaliert ins Vorschau-Label
+   eingepasst. Läuft synchron im GUI-Thread (kein Worker) — für normal große PDF-Seiten kein
+   spürbares Problem, und dank Caching entfällt erneutes Rendern beim Hin- und Herblättern
+   innerhalb derselben Sitzung.
 6. **Rechte Seite: Editierbare Felder.** Absender, Dokumenttyp, Datum, Titel sind normale
    `QLineEdit`s, vorbefüllt aus dem KI-Ergebnis, aber frei überschreibbar. Jede Änderung an
    Absender/Datum/Titel löst `update_filename()` aus, das über `build_filename_from_gui()` live
@@ -143,13 +161,15 @@ dass ein fehlendes Datum im Dateinamen sichtbar bleibt und nicht einfach verschl
   Dokumentenordner des Autors gebaut, nicht als generisches Mehrsprachen-Produkt (deutschsprachige
   Rechnungsformate, Kontoauszüge klassischer deutscher Banken usw.).
 - **Lokales LLM statt Cloud-API**: langsamer (siehe `TODO.md`, ~21 s pro Dokument im Test) und
-  qualitativ von der Modellwahl (`qwen3:8b`, hart codiert) abhängig, dafür ohne laufende Kosten und
-  ohne Dritt-Server-Kontakt für sensible Inhalte.
+  qualitativ von der Modellwahl abhängig (Standard `qwen3:8b`, per `OLLAMA_MODEL` in `.env`
+  konfigurierbar), dafür ohne laufende Kosten und ohne Dritt-Server-Kontakt für sensible Inhalte.
 - **Kein Undo für Umbenennungen**: eine falsch angewendete KI-Vorschlag-Umbenennung muss aktuell
   manuell rückgängig gemacht werden (Datei suchen, zurückbenennen).
-- **Kein persistenter Cache über Sitzungen hinweg**: wird derselbe Ordner erneut geöffnet, werden
-  alle PDFs erneut analysiert — es gibt keine Zwischenspeicherung von Ergebnissen keyed auf
-  Dateipfad/-hash.
+- **Kein persistenter Ergebnis-Cache über Sitzungen hinweg**: wird derselbe Ordner erneut geöffnet,
+  werden alle PDFs erneut von der KI analysiert — es gibt keine Zwischenspeicherung von KI-Ergebnissen
+  keyed auf Dateipfad/-hash. (Die gerenderten Vorschau-*Bilder* werden dagegen innerhalb einer
+  laufenden Sitzung gecacht, siehe `_get_cached_pixmap()` oben — das ist ein reiner
+  Rendering-Cache, kein KI-Ergebnis-Cache.)
 - **`category`-Feld existiert im Code, ist aber auskommentiert** (`gui/main_window.py`,
   `#self.category_edit`) — offenbar ein zurückgestelltes Feature, kein aktiver Teil des Flows.
 
@@ -160,5 +180,6 @@ dass ein fehlendes Datum im Dateinamen sichtbar bleibt und nicht einfach verschl
 | `PySide6` | Qt-GUI-Framework |
 | `PyMuPDF` (`fitz`) | PDF-Textextraktion + Seiten-Rendering |
 | `ollama` | Python-Client für die lokale Ollama-REST-API |
+| `python-dotenv` | Lädt `OLLAMA_MODEL`/`OLLAMA_HOST` aus einer optionalen `.env` (siehe `.env.example`) |
 
 Vollständige, versionsgepinnte Liste in `requirements.txt`.

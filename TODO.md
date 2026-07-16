@@ -185,34 +185,56 @@ Priorisiert nach Impact. `[x]` = bereits behoben seit der alten `PROJECT_ANALYSI
 
 ## Performance
 
-- [ ] Ollama-Inferenz ist auf dieser Maschine langsam: **~21 s** für ein kurzes Testdokument mit
+- [x] Ollama-Inferenz ist auf dieser Maschine langsam: **~21 s** für ein kurzes Testdokument mit
       `qwen3:8b`. Bei 3 parallelen Workern sind das grob 100 PDFs / 3 × 21 s ≈ **12 Minuten**
       Wartezeit für einen mittelgroßen Ordner — ohne jede Restzeit-Schätzung in der UI (nur ein
       Zähler „x von y").
-- [ ] 6000-Zeichen-Prompt-Truncation (`text[:6000]` in `AIAnalyzer.analyze`) verwirft bei
+      **Erledigt (Restzeit-Schätzung, nicht die Ollama-Geschwindigkeit selbst — die ist durch
+      externe Hardware/Modellwahl bestimmt und nicht code-seitig behebbar):** `on_ai_finished()`
+      berechnet aus der bisherigen Wanduhrzeit pro fertiger Datei eine Hochrechnung für die
+      verbleibenden Dateien und zeigt sie als „`X von Y fertig · ~Zeit verbleibend`“ an
+      (`ai_eta_label`, `format_duration()`). End-to-end mit einem verzögerten Mock verifiziert:
+      die Anzeige zählt sichtbar herunter und wird nach Abschluss geleert.
+- [x] 6000-Zeichen-Prompt-Truncation (`text[:6000]` in `AIAnalyzer.analyze`) verwirft bei
       mehrseitigen Dokumenten Inhalte, die weiter hinten stehen (Rechnungssumme, Unterschrift,
       Schlussdatum), ohne relevante Abschnitte zu priorisieren. Test mit 500-seitigem Dokument:
       53.000 Zeichen extrahiert, 47.000 davon werden stillschweigend abgeschnitten.
-- [ ] `show_current_pdf()` rendert bei jeder Navigation (Vorherige/Nächste) synchron im GUI-Thread
+      **Erledigt:** `AIAnalyzer._truncate_for_prompt()` nimmt bei zu langem Text jetzt die ersten
+      4500 UND die letzten 1500 Zeichen (Budget weiterhin 6000 Zeichen gesamt), getrennt durch eine
+      `[... N Zeichen gekürzt ...]`-Markierung, statt nur den Anfang zu behalten — Inhalte vom Ende
+      des Dokuments gehen dadurch nicht mehr automatisch verloren.
+- [x] `show_current_pdf()` rendert bei jeder Navigation (Vorherige/Nächste) synchron im GUI-Thread
       neu, ohne Caching — bei normalen PDFs unauffällig, aber bei größeren Dateien oder häufigem
       Hin-und-Herblättern unnötig langsam (siehe auch DoS-Punkt oben für den Extremfall).
+      **Erledigt:** `_get_cached_pixmap()` cacht gerenderte `QPixmap`s nach `(Pfad, mtime)`, LRU-
+      verdrängt bei mehr als `PREVIEW_CACHE_MAX_ENTRIES = 30` Einträgen. Verifiziert: wiederholtes
+      Anzeigen derselben Datei rendert nur noch einmal; eine geänderte mtime invalidiert den
+      Cache-Eintrag korrekt.
 
 ## Projekt-Hygiene / vor dem ersten Commit
 
 - [x] **Kein `.gitignore`** — erledigt: `.gitignore` deckt `.venv/`, `.DS_Store`, `__pycache__/`,
-      `*.pyc`, `.claude/settings.local.json` ab.
+      `*.pyc`, `.claude/settings.local.json`, `.env` ab.
 - [x] **Keine `LICENSE`-Datei.** Erledigt: MIT-Lizenz (`LICENSE`).
-- [x] **Keine Tests.** Erledigt: `tests/` mit 41 Tests (`pytest`, siehe `README.md` →
-      „Testing"). Deckt `FileManager.find_pdfs`, `normalize_date`, `AIAnalyzer` (JSON-Parsing +
-      gemockter `chat()`), `PdfReader` gegen synthetische Fehlerfälle, sowie Dateinamens-/
-      Kollisionslogik ab. Drei Tests sind bewusst `xfail` und dokumentieren die noch offenen Bugs
-      oben (case-sensitive PDF-Suche, Path Traversal ×2) — sobald diese gefixt werden, schlagen die
-      Tests unerwartet grün an (XPASS) und der `xfail`-Marker muss entfernt werden.
-- [ ] Verwaiste `python-dotenv`-Abhängigkeit in `requirements.txt` — wird nirgends im Code
+- [x] **Keine Tests.** Erledigt: `tests/` mit 86 Tests (`pytest`, siehe `README.md` →
+      „Testing"). Deckt `FileManager.find_pdfs`, `normalize_date`, `AIAnalyzer` (JSON-Parsing,
+      Prompt-Kürzung, Modell-/Host-Konfiguration + gemockter `chat()`), `PdfReader` gegen
+      synthetische Fehlerfälle, Dateinamens-/Kollisionslogik, Vorschau-Caching und die
+      Restzeit-Schätzung ab. Keine `xfail`-Tests mehr.
+- [x] Verwaiste `python-dotenv`-Abhängigkeit in `requirements.txt` — wird nirgends im Code
       importiert oder verwendet (kein `os.getenv`, kein `load_dotenv` im gesamten Repo). Vermutlich
       Überbleibsel einer geplanten `.env`-Konfiguration, die nie umgesetzt wurde.
-- [ ] Modellname (`"qwen3:8b"`) und Ollama-Host sind hart codiert in `core/ai_analyzer.py` — keine
+      **Erledigt — gemeinsam mit dem nächsten Punkt:** statt die Abhängigkeit zu entfernen, wurde
+      die offenbar ursprünglich geplante `.env`-Konfiguration tatsächlich umgesetzt (siehe unten).
+      `python-dotenv` ist jetzt kein totes Gewicht mehr, sondern wird aktiv genutzt.
+- [x] Modellname (`"qwen3:8b"`) und Ollama-Host sind hart codiert in `core/ai_analyzer.py` — keine
       Möglichkeit, das Modell ohne Codeänderung zu wechseln.
+      **Erledigt:** `_resolve_model()`/`_resolve_host()` lesen `OLLAMA_MODEL`/`OLLAMA_HOST` aus der
+      Umgebung, mit `qwen3:8b`/lokalem Ollama (`http://localhost:11434`) als Default, falls nicht
+      gesetzt. `load_dotenv()` lädt optional eine `.env`-Datei im Projektverzeichnis (Vorlage:
+      `.env.example`); `.env` selbst ist in `.gitignore`. End-to-end verifiziert: sowohl per
+      Umgebungsvariable als auch über eine echte `.env`-Datei gesetzte Werte werden übernommen,
+      ein echter Ollama-Request mit den Default-Werten funktioniert weiterhin.
 - [x] Namensverwirrung `app.py`/`old_main.py` (siehe Bug oben) — erledigt.
 
 ## Bereits vorhandene, funktionierende Kernfunktionalität (verifiziert)
